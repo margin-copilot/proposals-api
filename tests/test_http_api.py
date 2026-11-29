@@ -1,10 +1,23 @@
+import base64
+import json
+
 import httpx
+import jwt
 import pytest
 from margin_copilot_shared.testing.issuer import LocalIssuer
 
 from proposals_api.adapters.inbound.http_api import create_http_app
 from proposals_api.adapters.outbound.fakes import FakePriceBook, MemoryProposalStore
-from tests.helpers import G_CENTER, G_DIRECTORS, G_NORTH, GROUPS, PRICES, PRODUCTS
+from tests.helpers import (
+    G_CENTER,
+    G_DIRECTORS,
+    G_NORTH,
+    GROUPS,
+    NOW,
+    PRICES,
+    PRODUCTS,
+    RAMADAN_DAY,
+)
 
 AUDIENCE = "proposals-api"
 
@@ -15,13 +28,20 @@ def issuer():
 
 
 @pytest.fixture
-def client(issuer):
+def now():
+    """The service's clock; a test moves it with @pytest.mark.parametrize("now", [...])."""
+    return NOW
+
+
+@pytest.fixture
+def client(issuer, now):
     app = create_http_app(
         FakePriceBook(PRODUCTS, PRICES),
         MemoryProposalStore(),
         GROUPS,
         issuer.validator(audience=AUDIENCE, allowed_callers=frozenset({"action-agent"})),
         issuer.validator(audience=AUDIENCE, allowed_callers=frozenset({"cli"})),
+        clock=lambda: now,
         rules_validator=issuer.validator(
             audience=AUDIENCE, allowed_callers=frozenset({"orchestrator"})
         ),
@@ -35,6 +55,7 @@ def bearer(issuer, azp, *groups, oid="oid-user"):
 
 
 UHT = {"product": "UHT milk 1 L", "region": "N", "new_price": "7.25"}
+CHECK = {"product": "UHT milk 1 L", "region": "N", "change_pct": "3.6"}
 
 
 async def make_draft(client, issuer, body=UHT, *groups):
@@ -48,24 +69,77 @@ async def test_a_draft_is_201_and_pending(client, issuer):
     assert (body["status"], body["approver"], body["new_price"]) == ("pending", "manager", "7.25")
 
 
-async def test_an_agent_token_cannot_decide(client, issuer):
-    proposal = (await make_draft(client, issuer, UHT, G_NORTH)).json()
-    agent = bearer(issuer, "action-agent", G_DIRECTORS)
-    for method, path in [
-        ("POST", f"/proposals/N/{proposal['id']}/approve"),
-        ("POST", f"/proposals/N/{proposal['id']}/reject"),
-        ("GET", "/proposals"),
-    ]:
-        response = await client.request(method, path, headers=agent)
-        assert (response.status_code, response.json()) == (
+SOME_ID = "a" * 32
+# Route: (method, path, body, the one calling app it accepts).
+ROUTES = {
+    "drafts": ("POST", "/drafts", UHT, "action-agent"),
+    "listing": ("GET", "/proposals", None, "cli"),
+    "approve": ("POST", f"/proposals/N/{SOME_ID}/approve", None, "cli"),
+    "reject": ("POST", f"/proposals/N/{SOME_ID}/reject", None, "cli"),
+    "rules": ("POST", "/rules/check", CHECK, "orchestrator"),
+}
+CALLERS = ("action-agent", "cli", "orchestrator", "unlisted-cli")
+
+
+async def call(client, route, token):
+    method, path, body, _ = ROUTES[route]
+    return await client.request(
+        method, path, json=body, headers={"Authorization": f"Bearer {token}"}
+    )
+
+
+@pytest.mark.parametrize("route", ROUTES)
+async def test_each_route_accepts_only_its_own_callers(client, issuer, route):
+    """The orchestrator's token opens only the rules check, an agent's never a decision."""
+    refused = {}
+    for azp in CALLERS:
+        token = issuer.issue(audience=AUDIENCE, azp=azp, groups=[G_DIRECTORS])
+        response = await call(client, route, token)
+        refused[azp] = (response.status_code, response.json()) == (
             403,
             {"error": "calling app not allowed"},
         )
+    own = ROUTES[route][3]
+    assert refused == {azp: azp != own for azp in CALLERS}
 
 
-async def test_a_review_token_cannot_draft(client, issuer):
-    response = await client.post("/drafts", json=UHT, headers=bearer(issuer, "cli", G_DIRECTORS))
-    assert (response.status_code, response.json()) == (403, {"error": "calling app not allowed"})
+def b64(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+def changed_payload(issuer, azp):
+    token = issuer.issue(audience=AUDIENCE, azp=azp, groups=[G_NORTH])
+    header, _, signature = token.split(".")
+    claims = jwt.decode(token, options={"verify_signature": False}) | {"groups": [G_DIRECTORS]}
+    return f"{header}.{b64(json.dumps(claims).encode())}.{signature}"
+
+
+def unsigned(issuer, azp):
+    payload = issuer.issue(audience=AUDIENCE, azp=azp, groups=[G_DIRECTORS]).split(".")[1]
+    return f"{b64(json.dumps({'alg': 'none'}).encode())}.{payload}."
+
+
+OTHER_TENANT = "22222222-2222-2222-2222-222222222222"
+FOREIGN = {
+    "wrong aud": lambda issuer, azp: issuer.issue(audience="another-api", azp=azp),
+    "expired": lambda issuer, azp: issuer.issue(audience=AUDIENCE, azp=azp, lifetime=-60),
+    "another issuer": lambda _, azp: LocalIssuer(OTHER_TENANT).issue(audience=AUDIENCE, azp=azp),
+    "changed payload": changed_payload,
+    "alg none": unsigned,
+}
+
+
+@pytest.mark.parametrize("route", ROUTES)
+async def test_foreign_tokens_are_401_on_every_route(client, issuer, route):
+    own = ROUTES[route][3]
+    statuses = {
+        variant: (await call(client, route, make(issuer, own))).status_code
+        for variant, make in FOREIGN.items()
+    }
+    assert statuses == dict.fromkeys(FOREIGN, 401)
+    no_scope = issuer.issue(audience=AUDIENCE, azp=own, scp="other.scope", groups=[G_NORTH])
+    response = await call(client, route, no_scope)
+    assert (response.status_code, response.json()) == (403, {"error": "missing scope"})
 
 
 async def test_people_list_and_decide(client, issuer):
@@ -178,9 +252,6 @@ async def test_a_cross_origin_decision_still_needs_a_review_token(issuer):
     assert response.headers["access-control-allow-origin"] == WEB
 
 
-CHECK = {"product": "UHT milk 1 L", "region": "N", "change_pct": "3.6"}
-
-
 async def test_a_rules_check_is_200_for_the_orchestrator(client, issuer):
     orchestrator = bearer(issuer, "orchestrator", G_NORTH)
     response = await client.post("/rules/check", json=CHECK, headers=orchestrator)
@@ -201,19 +272,6 @@ async def test_another_regions_check_is_a_no_access_verdict(client, issuer):
     assert {k: v for k, v in response.json().items() if v is not None} == {"refusal": "no_access"}
 
 
-@pytest.mark.parametrize("azp", ["action-agent", "cli"])
-async def test_only_the_orchestrator_may_check_rules(client, issuer, azp):
-    response = await client.post("/rules/check", json=CHECK, headers=bearer(issuer, azp, G_NORTH))
-    assert (response.status_code, response.json()) == (403, {"error": "calling app not allowed"})
-
-
-async def test_a_rules_token_can_only_check(client, issuer):
-    orchestrator = bearer(issuer, "orchestrator", G_DIRECTORS)
-    drafted = await client.post("/drafts", json=UHT, headers=orchestrator)
-    listed = await client.get("/proposals", headers=orchestrator)
-    assert drafted.status_code == listed.status_code == 403
-
-
 async def test_check_problems_keep_their_status(client, issuer):
     orchestrator = bearer(issuer, "orchestrator", G_NORTH)
     several = await client.post(
@@ -227,18 +285,47 @@ async def test_check_problems_keep_their_status(client, issuer):
 
 
 @pytest.mark.parametrize(
-    ("body", "status"),
+    ("body", "status", "error"),
     [
-        (b'{"product": "", "region": "N", "change_pct": "3.6"}', 400),
-        (b'{"product": "UHT milk 1 L", "region": "N", "change_pct": "-1"}', 400),
-        (b'{"product": "UHT milk 1 L", "region": "N", "change_pct": "3.6", "tier": "C"}', 400),
-        (b"{" + b" " * 5000 + b"}", 413),
+        (b'{"product": "", "region": "N", "change_pct": "3.6"}', 400, "invalid check"),
+        (b'{"product": "UHT milk 1 L", "region": "N", "change_pct": "-1"}', 400, "invalid check"),
+        (
+            b'{"product": "UHT milk 1 L", "region": "N", "change_pct": "3.6", "tier": "C"}',
+            400,
+            "invalid check",
+        ),
+        (b'{"product": "' + b"echo-me " * 640 + b'"}', 413, "request too large"),
     ],
 )
-async def test_bad_checks_are_refused_without_details(client, issuer, body, status):
+async def test_bad_checks_are_refused_without_details(client, issuer, body, status, error):
+    """Exactly the fixed error: nothing of the body comes back."""
     response = await client.post(
         "/rules/check", content=body, headers=bearer(issuer, "orchestrator", G_NORTH)
     )
-    assert response.status_code == status
-    if status == 400:
-        assert response.json() == {"error": "invalid check"}
+    assert (response.status_code, response.json()) == (status, {"error": error})
+
+
+@pytest.mark.parametrize("now", [RAMADAN_DAY])
+async def test_rules_check_agrees_with_drafts_during_ramadan(client, issuer):
+    orchestrator = bearer(issuer, "orchestrator", G_NORTH)
+    agent = bearer(issuer, "action-agent", G_NORTH)
+    milk = {"product": "Fresh milk 1 L", "region": "N", "change_pct": "1"}
+    checked = await client.post("/rules/check", json=milk, headers=orchestrator)
+    assert checked.status_code == 200
+    body = checked.json()
+    assert (body["verdict"], body["approver"], body["clause"]) == ("not_allowed", None, "PP-07 §2")
+    assert (body["manager_limit_pct"], body["cap_pct"]) == (None, None)
+    drafted = await client.post("/drafts", json=milk, headers=agent)
+    assert (drafted.status_code, drafted.json()["clause"]) == (422, "PP-07 §2")
+
+    cola = {"product": "Cola 1 L", "region": "N", "change_pct": "3"}
+    body = (await client.post("/rules/check", json=cola, headers=orchestrator)).json()
+    assert (body["verdict"], body["approver"], body["clause"]) == (
+        "needs_director",
+        "director",
+        "PP-07 §3",
+    )
+    assert (body["manager_limit_pct"], body["cap_pct"]) == (None, None)
+    drafted = await client.post("/drafts", json=cola, headers=agent)
+    assert drafted.status_code == 201
+    assert (drafted.json()["approver"], drafted.json()["clause"]) == ("director", "PP-07 §3")

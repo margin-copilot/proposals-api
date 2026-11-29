@@ -71,7 +71,8 @@ def create_http_app(
             rules_check = RulesCheck.model_validate_json(body)
         except ValidationError:
             return JSONResponse({"error": "invalid check"}, status_code=400)
-        verdict = await check(rules_check, current_request().caller, groups, prices)
+        caller = current_request().caller
+        verdict = await check(rules_check, caller, groups, prices, on=clock().date())
         return JSONResponse(verdict.model_dump(mode="json"))
 
     async def list_proposals(request: Request) -> JSONResponse:

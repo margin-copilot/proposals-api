@@ -19,18 +19,21 @@ Each route group has its own instance of the shared token check, so an agent's t
 
 **The rules check** is the draft's logic without the draft, for the orchestrator's fast lane: same token facts, same product lookup and current price read as the user, same rules. Its verdict is for the percent asked, not a rounded price's (4.05% on Tier B needs the director even though the price rounds to +4.00%):
 - `allowed`: this caller may apply it (a manager within the manager's limit, or the director within the cap); `needs_director`: within the cap, over the caller's limit; `not_allowed`: over the cap. `approver` is absent only for `not_allowed`.
-- `manager_limit_pct` and `cap_pct` are the tier's limits (PP-04 §3.1–3.3), both absent for fresh produce; `clause` names the rule applied.
+- `manager_limit_pct` and `cap_pct` are the tier's limits (PP-04 §3.1–3.3), both absent for fresh produce and for a PP-07 verdict; `clause` names the rule applied.
+- The check applies the rules on the service clock's UTC date, as a draft made now would.
 - A region the caller's token doesn't cover is 200 with only `refusal: "no_access"`, decided before any lookup. A missing product or price is 404, several matches 409, a token without a pricing role 403, a body that breaks the contract 400 `invalid check`, over 4,096 bytes 413.
 
 **Where each fact comes from:**
 - **Role and region:** the token's `groups` claim, mapped by `REGION_GROUPS`. A group overage, no region group, or two region groups without the directors group are refused.
 - **Tier and current price:** Azure SQL, read as the user (on-behalf-of, row-level security). The current price is the shelf price on the last day with sales. A draft can't carry either.
-- **The percent:** computed exactly. The approver needed is decided at draft time and stored. The tier limits are one table (`TIER_LIMITS`), read by drafts and checks alike.
+- **The percent:** computed exactly. The approver needed is decided at draft time and stored, then decided again on the approval's date; the stricter one wins, so a stored director is never relaxed. The tier limits are one table (`TIER_LIMITS`), read by drafts and checks alike.
+- **The date:** each action's own UTC date (Morocco keeps UTC during Ramadan). A draft has no effective date.
 
 **Rules:**
 - **Managers** approve Tier B up to +4% and Tier C up to +8% in their region.
 - **The director** approves everything else: every Tier A change, every cut, and every fresh-produce increase (PP-04 §3.4: tomatoes, potatoes, onions and oranges, without the tier caps).
-- **Percents** are shown with two decimals, and rounding never lands on a limit (0, 3, 4, 8, 10%) that the exact value isn't on. Prices are stored in cents.
+- **Ramadan (PP-07, 18 Feb to 19 Mar 2026 inclusive):** no Tier A increase at all, even with the director and for fresh produce (§2). A Tier C or dates increase (a product whose name has the word "dates") needs the director up to +5% and can't be drafted or approved over it (§3). Cuts follow PP-04. A draft made before Ramadan and approved during it is checked again on the approval's date.
+- **Percents** are shown with two decimals, and rounding never lands on a limit (0, 3, 4, 5, 8, 10%) that the exact value isn't on. Prices are stored in cents.
 - **Hard caps:** Tier A over +3% (PP-04 §3.1) and Tier B over +10% (PP-04 §3.2) can't be drafted.
 - **Rejecting** needs access to the region only.
 
@@ -41,7 +44,7 @@ Each route group has its own instance of the shared token check, so an agent's t
 | 403 | `region not allowed`, `needs the pricing director`, `no pricing role in your token` |
 | 404 | `no product matches`, `no current price`, `no such proposal` |
 | 409 | `several products match` (with `matches`), `already decided`, `changed meanwhile` |
-| 422 | the hard caps (with `clause`), no change, `Say which region: …` for the director |
+| 422 | the hard caps and PP-07 (with `clause`), no change, `Say which region: …` for the director |
 
 ## Settings
 

@@ -4,7 +4,7 @@ token."""
 
 import uuid
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Protocol
 
@@ -14,6 +14,7 @@ from margin_copilot_shared.security.tokens import Caller
 from proposals_api.domain.rules import (
     CENT,
     REGIONS,
+    TIER_CLAUSES,
     TIER_LIMITS,
     Ambiguous,
     Conflict,
@@ -24,7 +25,6 @@ from proposals_api.domain.rules import (
     authority,
     change_pct,
     check_decision,
-    is_fresh_produce,
     may_access,
     price_after,
     required_approver,
@@ -82,7 +82,7 @@ async def draft(
     else:
         new = price_after(current, request.change_pct)
     pct = change_pct(current, new)
-    approver, clause = required_approver(product.tier, pct, is_fresh_produce(product.name))
+    approver, clause = required_approver(product.tier, pct, product.name, on=now.date())
     proposal = Proposal(
         id=uuid.uuid4().hex,
         region=region,
@@ -103,10 +103,11 @@ async def draft(
 
 
 async def check(
-    request: RulesCheck, caller: Caller, groups: RegionGroups, prices: PriceBook
+    request: RulesCheck, caller: Caller, groups: RegionGroups, prices: PriceBook, *, on: date
 ) -> RulesVerdict:
-    """The draft's rules without the draft (D-047): nothing is stored. Another region is a
-    `no_access` verdict decided from the token, before any lookup, so it learns nothing."""
+    """The draft's rules without the draft (D-047), as on `on`: nothing is stored. Another region
+    is a `no_access` verdict decided from the token, before any lookup, so it learns nothing. The
+    tier's limits come only with the tier's clause: fresh produce and PP-07 have none."""
     a = authority(caller.groups, caller.groups_overage, groups)
     if not may_access(a, request.region):
         return RulesVerdict(refusal="no_access")
@@ -114,9 +115,11 @@ async def check(
     current = await prices.current_price(product.sku, request.region)
     if current is None:
         raise NotFound("no current price")
-    fresh = is_fresh_produce(product.name)
-    verdict, approver, clause = verdict_for(a, product.tier, request.change_pct, fresh)
-    manager_limit, cap = (None, None) if fresh else TIER_LIMITS[product.tier]
+    verdict, approver, clause = verdict_for(
+        a, product.tier, request.change_pct, product.name, on=on
+    )
+    tiered = clause == TIER_CLAUSES[product.tier]
+    manager_limit, cap = TIER_LIMITS[product.tier] if tiered else (None, None)
     return RulesVerdict(
         product=product.name,
         tier=product.tier,
@@ -163,7 +166,7 @@ async def decide(
     proposal, etag = found
     if proposal.status != "pending":
         raise Conflict("already decided")
-    check_decision(a, proposal, approve)
+    check_decision(a, proposal, approve, on=now.date())
     decided = proposal.model_copy(
         update={
             "status": "approved" if approve else "rejected",

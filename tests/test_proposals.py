@@ -1,3 +1,4 @@
+from datetime import UTC, datetime
 from decimal import Decimal
 
 import pytest
@@ -15,6 +16,7 @@ from tests.helpers import (
     NOW,
     PRICES,
     PRODUCTS,
+    RAMADAN_DAY,
     caller,
 )
 
@@ -25,9 +27,9 @@ def book(products=PRODUCTS, prices=PRICES):
     return FakePriceBook(products, prices)
 
 
-async def make(request, who=NORTH, store=None, prices=None):
+async def make(request, who=NORTH, store=None, prices=None, now=NOW):
     store = store or MemoryProposalStore()
-    return await draft(request, who, GROUPS, prices or book(), store, NOW), store
+    return await draft(request, who, GROUPS, prices or book(), store, now), store
 
 
 async def test_tier_and_price_come_from_the_price_book():
@@ -134,13 +136,38 @@ async def test_a_fresh_produce_increase_goes_to_the_director():
     )
 
 
+async def test_a_draft_during_ramadan_follows_pp07():
+    store = MemoryProposalStore()
+    with pytest.raises(Invalid) as refused:
+        await make(
+            DraftRequest(product="Fresh milk 1 L", change_pct=Decimal("1")),
+            store=store,
+            now=RAMADAN_DAY,
+        )
+    assert refused.value.clause == "PP-07 §2"
+    assert await store.list(("N",), "pending") == []
+    cola, _ = await make(DraftRequest(product="Cola 1 L", change_pct=Decimal("3")), now=RAMADAN_DAY)
+    assert (cola.approver, cola.clause) == ("director", "PP-07 §3")
+
+
+async def test_the_decision_date_decides_for_a_draft_made_before_ramadan():
+    before, during = datetime(2026, 2, 10, 9, tzinfo=UTC), datetime(2026, 2, 20, 9, tzinfo=UTC)
+    cola = DraftRequest(product="Cola 1 L", change_pct=Decimal("3"))
+    proposal, store = await make(cola, now=before)
+    assert (proposal.approver, proposal.clause) == ("manager", "PP-04 §3.3")
+    with pytest.raises(Forbidden, match="needs the pricing director"):
+        await decide("N", proposal.id, True, NORTH, GROUPS, store, during)
+    approved = await decide("N", proposal.id, True, caller(G_DIRECTORS), GROUPS, store, during)
+    assert approved.status == "approved"
+
+
 def rules(product="UHT milk 1 L", region="N", pct="3.6"):
     return RulesCheck(product=product, region=region, change_pct=Decimal(pct))
 
 
 async def test_a_check_reads_tier_and_price_as_the_user_and_creates_nothing():
     """`check` takes no store: nothing it does can create a proposal."""
-    verdict = await check(rules(), NORTH, GROUPS, book())
+    verdict = await check(rules(), NORTH, GROUPS, book(), on=NOW.date())
     assert verdict == RulesVerdict(
         product="UHT milk 1 L",
         tier="B",
@@ -158,24 +185,26 @@ async def test_a_check_reads_tier_and_price_as_the_user_and_creates_nothing():
 
 async def test_a_manager_cannot_check_another_region():
     """A refusal decided by code from the token, before any lookup (an empty book would 404)."""
-    verdict = await check(rules(region="S"), NORTH, GROUPS, book(products=[]))
+    verdict = await check(rules(region="S"), NORTH, GROUPS, book(products=[]), on=NOW.date())
     assert verdict == RulesVerdict(refusal="no_access")
 
 
 async def test_a_check_without_a_visible_price_is_not_found():
     with pytest.raises(NotFound, match="no current price"):
-        await check(rules(product="Olive oil 1 L"), NORTH, GROUPS, book())
+        await check(rules(product="Olive oil 1 L"), NORTH, GROUPS, book(), on=NOW.date())
 
 
 async def test_a_check_on_several_matches_is_ambiguous():
     with pytest.raises(Ambiguous) as several:
-        await check(rules(product="milk"), NORTH, GROUPS, book())
+        await check(rules(product="milk"), NORTH, GROUPS, book(), on=NOW.date())
     assert several.value.matches == ("Fresh milk 1 L", "UHT milk 1 L")
 
 
 async def test_fresh_produce_has_no_tier_limits():
     tomatoes = Product("PRO-001", "Tomatoes 1 kg", "C")
     prices = book([tomatoes], {("PRO-001", "N"): Decimal("8.00")})
-    verdict = await check(rules(product="Tomatoes 1 kg", pct="5"), NORTH, GROUPS, prices)
+    verdict = await check(
+        rules(product="Tomatoes 1 kg", pct="5"), NORTH, GROUPS, prices, on=NOW.date()
+    )
     assert (verdict.verdict, verdict.clause) == ("needs_director", "PP-04 §3.4")
     assert (verdict.manager_limit_pct, verdict.cap_pct) == (None, None)
