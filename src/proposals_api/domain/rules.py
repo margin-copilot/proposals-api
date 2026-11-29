@@ -12,6 +12,13 @@ CENT = Decimal("0.01")
 # PP-04 §3.4: repriced weekly to follow market cost; §2.2 and §3.1–3.3 don't apply to them.
 FRESH_PRODUCE = ("tomatoes", "potatoes", "onions", "oranges")
 LIMITS = {Decimal(n) for n in (0, 3, 4, 8, 10)}  # where an approver or a cap changes (PP-04 §3)
+# Tier: (the manager may apply up to, nobody above), PP-04 §3.1–3.3. None: no such limit.
+TIER_LIMITS: dict[str, tuple[Decimal | None, Decimal | None]] = {
+    "A": (None, Decimal(3)),
+    "B": (Decimal(4), Decimal(10)),
+    "C": (Decimal(8), None),
+}
+TIER_CLAUSES = {"A": "PP-04 §3.1", "B": "PP-04 §3.2", "C": "PP-04 §3.3"}
 
 
 class ProposalProblem(Exception):
@@ -130,22 +137,29 @@ def required_approver(tier: str, pct: Decimal, fresh_produce: bool = False) -> t
         return "director", "PP-04 §3.5"
     if fresh_produce:
         return "director", "PP-04 §3.4"
-    if tier == "A":
-        if pct > 3:
-            raise Invalid(_capped("PP-04 §3.1", "A", 3, pct), clause="PP-04 §3.1")
-        return "director", "PP-04 §3.1"
-    if tier == "B":
-        if pct <= 4:
-            return "manager", "PP-04 §3.2"
-        if pct <= 10:
-            return "director", "PP-04 §3.2"
-        raise Invalid(_capped("PP-04 §3.2", "B", 10, pct), clause="PP-04 §3.2")
-    if tier == "C":
-        return ("manager" if pct <= 8 else "director"), "PP-04 §3.3"
-    raise ValueError(f"unknown tier {tier!r}")
+    if tier not in TIER_LIMITS:
+        raise ValueError(f"unknown tier {tier!r}")
+    (manager, cap), clause = TIER_LIMITS[tier], TIER_CLAUSES[tier]
+    if cap is not None and pct > cap:
+        raise Invalid(_capped(clause, tier, cap, pct), clause=clause)
+    return ("manager" if manager is not None and pct <= manager else "director"), clause
 
 
-def _capped(clause: str, tier: str, cap: int, pct: Decimal) -> str:
+def verdict_for(a: Authority, tier: str, pct: Decimal, fresh: bool) -> tuple[str, str | None, str]:
+    """(verdict, approver, clause) for the percent asked, not a rounded price's: `allowed` means
+    this caller may apply it, `needs_director` that it's within the cap but over their limit."""
+    try:
+        approver, clause = required_approver(tier, pct, fresh)
+    except Invalid as capped:
+        return "not_allowed", None, capped.clause
+    return (
+        ("allowed" if approver == "manager" or a.director else "needs_director"),
+        approver,
+        clause,
+    )
+
+
+def _capped(clause: str, tier: str, cap: Decimal, pct: Decimal) -> str:
     return f"{clause} caps Tier {tier} increases at {cap}%; this would be {shown_pct(pct):+.2f}%."
 
 

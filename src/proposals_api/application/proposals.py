@@ -1,5 +1,6 @@
-"""Use cases: draft, decide, list. The price book reads as the signed-in user; the store keeps
-proposals. Who may do what comes from domain.rules, with the caller from the validated token."""
+"""Use cases: draft, decide, list, check. The price book reads as the signed-in user; the store
+keeps proposals. Who may do what comes from domain.rules, with the caller from the validated
+token."""
 
 import uuid
 from dataclasses import dataclass
@@ -7,12 +8,13 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Protocol
 
-from margin_copilot_shared.contracts import DraftRequest, Proposal
+from margin_copilot_shared.contracts import DraftRequest, Proposal, RulesCheck, RulesVerdict
 from margin_copilot_shared.security.tokens import Caller
 
 from proposals_api.domain.rules import (
     CENT,
     REGIONS,
+    TIER_LIMITS,
     Ambiguous,
     Conflict,
     Forbidden,
@@ -27,6 +29,7 @@ from proposals_api.domain.rules import (
     price_after,
     required_approver,
     shown_pct,
+    verdict_for,
 )
 
 MAX_LISTED = 100
@@ -97,6 +100,36 @@ async def draft(
     )
     await store.add(proposal)
     return proposal
+
+
+async def check(
+    request: RulesCheck, caller: Caller, groups: RegionGroups, prices: PriceBook
+) -> RulesVerdict:
+    """The draft's rules without the draft (D-047): nothing is stored. Another region is a
+    `no_access` verdict decided from the token, before any lookup, so it learns nothing."""
+    a = authority(caller.groups, caller.groups_overage, groups)
+    if not may_access(a, request.region):
+        return RulesVerdict(refusal="no_access")
+    product = _one_product(await prices.find(request.product), request.product)
+    current = await prices.current_price(product.sku, request.region)
+    if current is None:
+        raise NotFound("no current price")
+    fresh = is_fresh_produce(product.name)
+    verdict, approver, clause = verdict_for(a, product.tier, request.change_pct, fresh)
+    manager_limit, cap = (None, None) if fresh else TIER_LIMITS[product.tier]
+    return RulesVerdict(
+        product=product.name,
+        tier=product.tier,
+        region=request.region,
+        current_price=current,
+        new_price=price_after(current, request.change_pct),
+        change_pct=request.change_pct,
+        verdict=verdict,
+        approver=approver,
+        manager_limit_pct=manager_limit,
+        cap_pct=cap,
+        clause=clause,
+    )
 
 
 def _one_product(found: list[Product], term: str) -> Product:

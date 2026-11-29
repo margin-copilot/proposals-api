@@ -1,13 +1,13 @@
-"""HTTP routes. Two route groups, each behind its own instance of the shared token check: drafts
-accept only the action agent's app; listing and decisions accept only apps people use (the CLI
-now, the web app in milestone 8). No agent can approve or reject."""
+"""HTTP routes. Three route groups, each behind its own instance of the shared token check: drafts
+accept only the action agent's app; the rules check only the orchestrator's (D-047); listing and
+decisions only apps people use (the CLI and the web app). No agent can approve or reject."""
 
 import re
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from functools import partial
 
-from margin_copilot_shared.contracts import DraftRequest, ProposalError
+from margin_copilot_shared.contracts import DraftRequest, ProposalError, RulesCheck
 from margin_copilot_shared.security.context import current_request
 from margin_copilot_shared.security.middleware import AuthMiddleware
 from margin_copilot_shared.security.tokens import TokenValidator
@@ -19,7 +19,14 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from proposals_api.application.proposals import PriceBook, ProposalStore, decide, draft, listing
+from proposals_api.application.proposals import (
+    PriceBook,
+    ProposalStore,
+    check,
+    decide,
+    draft,
+    listing,
+)
 from proposals_api.domain.rules import REGIONS, NotFound, ProposalProblem, RegionGroups
 
 MAX_BODY = 4_096
@@ -42,6 +49,7 @@ def create_http_app(
     review_validator: TokenValidator,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     allowed_origins: Sequence[str] = (),
+    rules_validator: TokenValidator | None = None,
 ) -> Starlette:
     async def create_draft(request: Request) -> JSONResponse:
         body = await request.body()
@@ -54,6 +62,17 @@ def create_http_app(
         caller = current_request().caller
         proposal = await draft(draft_request, caller, groups, prices, store, clock())
         return JSONResponse(proposal.model_dump(mode="json"), status_code=201)
+
+    async def check_rules(request: Request) -> JSONResponse:
+        body = await request.body()
+        if len(body) > MAX_BODY:
+            return JSONResponse({"error": "request too large"}, status_code=413)
+        try:
+            rules_check = RulesCheck.model_validate_json(body)
+        except ValidationError:
+            return JSONResponse({"error": "invalid check"}, status_code=400)
+        verdict = await check(rules_check, current_request().caller, groups, prices)
+        return JSONResponse(verdict.model_dump(mode="json"))
 
     async def list_proposals(request: Request) -> JSONResponse:
         status = request.query_params.get("status", "pending")
@@ -76,10 +95,16 @@ def create_http_app(
 
     drafts = [Middleware(AuthMiddleware, validator=draft_validator)]
     people = [Middleware(AuthMiddleware, validator=review_validator)]
+    rules = [Middleware(AuthMiddleware, validator=rules_validator)]
     decision = "/proposals/{region}/{proposal_id}"
     return Starlette(
         routes=[
             Route("/drafts", create_draft, methods=["POST"], middleware=drafts),
+            *(
+                [Route("/rules/check", check_rules, methods=["POST"], middleware=rules)]
+                if rules_validator
+                else []
+            ),
             Route("/proposals", list_proposals, methods=["GET"], middleware=people),
             Route(
                 f"{decision}/approve",

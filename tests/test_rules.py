@@ -5,6 +5,8 @@ import pytest
 from margin_copilot_shared.contracts import Proposal
 
 from proposals_api.domain.rules import (
+    TIER_LIMITS,
+    Authority,
     Forbidden,
     Invalid,
     authority,
@@ -13,6 +15,7 @@ from proposals_api.domain.rules import (
     parse_region_groups,
     price_after,
     required_approver,
+    verdict_for,
 )
 from tests.helpers import G_CENTER, G_DIRECTORS, G_NORTH, G_SOUTH, GROUPS, RAW_GROUPS
 
@@ -172,3 +175,33 @@ def test_fresh_produce_is_the_four_products_pp04_names():
         assert is_fresh_produce(name)
     for name in ("Orange juice 1 L", "Medjool dates 500 g", "Tomato paste 400 g"):
         assert not is_fresh_produce(name)
+
+
+def test_tier_limits_are_pp04s():
+    """(the manager may apply up to, nobody above), PP-04 §3.1–3.3."""
+    assert TIER_LIMITS == {"A": (None, D(3)), "B": (D(4), D(10)), "C": (D(8), None)}
+
+
+NORTH_MANAGER = Authority(director=False, region="N")
+DIRECTOR = Authority(director=True, region=None)
+
+
+@pytest.mark.parametrize(
+    ("who", "tier", "pct", "fresh", "expected"),
+    [
+        (NORTH_MANAGER, "B", "4", False, ("allowed", "manager", "PP-04 §3.2")),
+        (NORTH_MANAGER, "B", "4.01", False, ("needs_director", "director", "PP-04 §3.2")),
+        (NORTH_MANAGER, "B", "4.05", False, ("needs_director", "director", "PP-04 §3.2")),
+        (NORTH_MANAGER, "B", "10", False, ("needs_director", "director", "PP-04 §3.2")),
+        (NORTH_MANAGER, "B", "10.01", False, ("not_allowed", None, "PP-04 §3.2")),
+        (NORTH_MANAGER, "A", "3", False, ("needs_director", "director", "PP-04 §3.1")),
+        (NORTH_MANAGER, "A", "3.01", False, ("not_allowed", None, "PP-04 §3.1")),
+        (NORTH_MANAGER, "C", "8", False, ("allowed", "manager", "PP-04 §3.3")),
+        (NORTH_MANAGER, "C", "8.01", False, ("needs_director", "director", "PP-04 §3.3")),
+        (NORTH_MANAGER, "B", "5", True, ("needs_director", "director", "PP-04 §3.4")),
+        (DIRECTOR, "B", "6", False, ("allowed", "director", "PP-04 §3.2")),
+        (DIRECTOR, "A", "3.01", False, ("not_allowed", None, "PP-04 §3.1")),
+    ],
+)
+def test_the_verdict_is_for_the_percent_asked(who, tier, pct, fresh, expected):
+    assert verdict_for(who, tier, D(pct), fresh) == expected

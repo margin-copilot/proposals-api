@@ -11,6 +11,7 @@ async def test_fake_mode_requires_tokens(monkeypatch):
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://p") as c:
         assert (await c.post("/drafts", json={})).status_code == 401
         assert (await c.get("/proposals")).status_code == 401
+        assert (await c.post("/rules/check", json={})).status_code == 401
 
 
 AZURE = {
@@ -20,6 +21,7 @@ AZURE = {
     "AZURE_CLIENT_ID": "managed-identity-client-id",
     "DRAFT_CALLERS": "action-agent-client-id",
     "REVIEW_CALLERS": "cli-client-id",
+    "RULES_CALLERS": "orchestrator-client-id",
     "REGION_GROUPS": RAW_GROUPS,
     "SQL_SERVER": "sql-example.database.windows.net",
     "SQL_DATABASE": "riad",

@@ -22,6 +22,9 @@ def client(issuer):
         GROUPS,
         issuer.validator(audience=AUDIENCE, allowed_callers=frozenset({"action-agent"})),
         issuer.validator(audience=AUDIENCE, allowed_callers=frozenset({"cli"})),
+        rules_validator=issuer.validator(
+            audience=AUDIENCE, allowed_callers=frozenset({"orchestrator"})
+        ),
     )
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://p")
 
@@ -173,3 +176,69 @@ async def test_a_cross_origin_decision_still_needs_a_review_token(issuer):
     )
     assert (response.status_code, response.json()) == (403, {"error": "calling app not allowed"})
     assert response.headers["access-control-allow-origin"] == WEB
+
+
+CHECK = {"product": "UHT milk 1 L", "region": "N", "change_pct": "3.6"}
+
+
+async def test_a_rules_check_is_200_for_the_orchestrator(client, issuer):
+    orchestrator = bearer(issuer, "orchestrator", G_NORTH)
+    response = await client.post("/rules/check", json=CHECK, headers=orchestrator)
+    assert response.status_code == 200
+    body = response.json()
+    assert (body["tier"], body["new_price"], body["verdict"]) == ("B", "7.25", "allowed")
+    assert (body["approver"], body["clause"], body["refusal"]) == ("manager", "PP-04 §3.2", None)
+    north = bearer(issuer, "cli", G_NORTH)
+    assert (await client.get("/proposals", headers=north)).json() == {"proposals": []}
+
+
+async def test_another_regions_check_is_a_no_access_verdict(client, issuer):
+    orchestrator = bearer(issuer, "orchestrator", G_NORTH)
+    response = await client.post(
+        "/rules/check", json={**CHECK, "region": "S"}, headers=orchestrator
+    )
+    assert response.status_code == 200
+    assert {k: v for k, v in response.json().items() if v is not None} == {"refusal": "no_access"}
+
+
+@pytest.mark.parametrize("azp", ["action-agent", "cli"])
+async def test_only_the_orchestrator_may_check_rules(client, issuer, azp):
+    response = await client.post("/rules/check", json=CHECK, headers=bearer(issuer, azp, G_NORTH))
+    assert (response.status_code, response.json()) == (403, {"error": "calling app not allowed"})
+
+
+async def test_a_rules_token_can_only_check(client, issuer):
+    orchestrator = bearer(issuer, "orchestrator", G_DIRECTORS)
+    drafted = await client.post("/drafts", json=UHT, headers=orchestrator)
+    listed = await client.get("/proposals", headers=orchestrator)
+    assert drafted.status_code == listed.status_code == 403
+
+
+async def test_check_problems_keep_their_status(client, issuer):
+    orchestrator = bearer(issuer, "orchestrator", G_NORTH)
+    several = await client.post(
+        "/rules/check", json={**CHECK, "product": "milk"}, headers=orchestrator
+    )
+    assert (several.status_code, several.json()["error"]) == (409, "several products match")
+    no_price = await client.post(
+        "/rules/check", json={**CHECK, "product": "Olive oil 1 L"}, headers=orchestrator
+    )
+    assert (no_price.status_code, no_price.json()["error"]) == (404, "no current price")
+
+
+@pytest.mark.parametrize(
+    ("body", "status"),
+    [
+        (b'{"product": "", "region": "N", "change_pct": "3.6"}', 400),
+        (b'{"product": "UHT milk 1 L", "region": "N", "change_pct": "-1"}', 400),
+        (b'{"product": "UHT milk 1 L", "region": "N", "change_pct": "3.6", "tier": "C"}', 400),
+        (b"{" + b" " * 5000 + b"}", 413),
+    ],
+)
+async def test_bad_checks_are_refused_without_details(client, issuer, body, status):
+    response = await client.post(
+        "/rules/check", content=body, headers=bearer(issuer, "orchestrator", G_NORTH)
+    )
+    assert response.status_code == status
+    if status == 400:
+        assert response.json() == {"error": "invalid check"}

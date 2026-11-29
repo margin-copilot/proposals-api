@@ -432,8 +432,8 @@ wheels = [
 
 [[package]]
 name = "margin-copilot-shared"
-version = "0.5.0"
-source = { git = "https://github.com/margin-copilot/shared?tag=v0.5.0#c910ad1eae9eeccc488076ab1acb7dee0751abf5" }
+version = "0.6.1"
+source = { git = "https://github.com/margin-copilot/shared?tag=v0.6.1#ffb311ef7e575f95c0f949bce3766f8a939081dc" }
 dependencies = [
     { name = "azure-identity" },
     { name = "azure-monitor-opentelemetry" },
@@ -907,7 +907,7 @@ requires-dist = [
     { name = "aiohttp", specifier = "==3.14.5" },
     { name = "azure-data-tables", specifier = "==12.7.0" },
     { name = "azure-identity", specifier = "==1.27.0" },
-    { name = "margin-copilot-shared", git = "https://github.com/margin-copilot/shared?tag=v0.5.0" },
+    { name = "margin-copilot-shared", git = "https://github.com/margin-copilot/shared?tag=v0.6.1" },
     { name = "mssql-python", specifier = "==1.17.0" },
     { name = "pydantic", specifier = "==2.14.3" },
     { name = "starlette", specifier = "==1.10.0" },

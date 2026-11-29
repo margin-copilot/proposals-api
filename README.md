@@ -11,15 +11,21 @@ Part of **Margin Copilot**, a secure multi-agent pricing assistant on Azure, bui
 | Route | Who may call | What |
 |---|---|---|
 | `POST /drafts` | the action agent's app only (`DRAFT_CALLERS`) | `DraftRequest` → 201 `Proposal`, status `pending` |
+| `POST /rules/check` | the orchestrator's app only (`RULES_CALLERS`) | `RulesCheck` → 200 `RulesVerdict`; nothing is stored (D-047) |
 | `GET /proposals?status=pending\|approved\|rejected` | apps people use (`REVIEW_CALLERS`) | `{"proposals": [...]}`: a manager's region, or every region for the director; newest first, at most 100 |
 | `POST /proposals/{region}/{id}/approve`, `…/reject` | apps people use | 200 `Proposal` |
 
-Each route group has its own instance of the shared token check, so an agent's token can never reach a decision.
+Each route group has its own instance of the shared token check, so an agent's token can never reach a decision, and the orchestrator's can only check rules.
+
+**The rules check** is the draft's logic without the draft, for the orchestrator's fast lane: same token facts, same product lookup and current price read as the user, same rules. Its verdict is for the percent asked, not a rounded price's (4.05% on Tier B needs the director even though the price rounds to +4.00%):
+- `allowed`: this caller may apply it (a manager within the manager's limit, or the director within the cap); `needs_director`: within the cap, over the caller's limit; `not_allowed`: over the cap. `approver` is absent only for `not_allowed`.
+- `manager_limit_pct` and `cap_pct` are the tier's limits (PP-04 §3.1–3.3), both absent for fresh produce; `clause` names the rule applied.
+- A region the caller's token doesn't cover is 200 with only `refusal: "no_access"`, decided before any lookup. A missing product or price is 404, several matches 409, a token without a pricing role 403, a body that breaks the contract 400 `invalid check`, over 4,096 bytes 413.
 
 **Where each fact comes from:**
 - **Role and region:** the token's `groups` claim, mapped by `REGION_GROUPS`. A group overage, no region group, or two region groups without the directors group are refused.
 - **Tier and current price:** Azure SQL, read as the user (on-behalf-of, row-level security). The current price is the shelf price on the last day with sales. A draft can't carry either.
-- **The percent:** computed exactly. The approver needed is decided at draft time and stored.
+- **The percent:** computed exactly. The approver needed is decided at draft time and stored. The tier limits are one table (`TIER_LIMITS`), read by drafts and checks alike.
 
 **Rules:**
 - **Managers** approve Tier B up to +4% and Tier C up to +8% in their region.
@@ -39,7 +45,7 @@ Each route group has its own instance of the shared token check, so an agent's t
 
 ## Settings
 
-Names in [.env.example](.env.example); no defaults in azure mode. `ALLOWED_ORIGINS` lists the exact browser origins (the web app) allowed to call the routes, comma-separated: CORS only, the token checks still decide. Proposals live in Table Storage (PartitionKey = region, RowKey = ID), written keylessly with the service's managed identity.
+Names in [.env.example](.env.example); no defaults in azure mode. `RULES_CALLERS` lists the app IDs allowed to check rules (the orchestrator), and the service doesn't start without it. `ALLOWED_ORIGINS` lists the exact browser origins (the web app) allowed to call the routes, comma-separated: CORS only, the token checks still decide. Proposals live in Table Storage (PartitionKey = region, RowKey = ID), written keylessly with the service's managed identity.
 
 ## Run and test
 

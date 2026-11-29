@@ -1,10 +1,10 @@
 from decimal import Decimal
 
 import pytest
-from margin_copilot_shared.contracts import DraftRequest
+from margin_copilot_shared.contracts import DraftRequest, RulesCheck, RulesVerdict
 
 from proposals_api.adapters.outbound.fakes import FakePriceBook, MemoryProposalStore
-from proposals_api.application.proposals import Product, decide, draft, listing
+from proposals_api.application.proposals import Product, check, decide, draft, listing
 from proposals_api.domain.rules import Ambiguous, Conflict, Forbidden, Invalid, NotFound
 from tests.helpers import (
     G_CENTER,
@@ -132,3 +132,50 @@ async def test_a_fresh_produce_increase_goes_to_the_director():
         "PP-04 §3.4",
         Decimal("5.00"),
     )
+
+
+def rules(product="UHT milk 1 L", region="N", pct="3.6"):
+    return RulesCheck(product=product, region=region, change_pct=Decimal(pct))
+
+
+async def test_a_check_reads_tier_and_price_as_the_user_and_creates_nothing():
+    """`check` takes no store: nothing it does can create a proposal."""
+    verdict = await check(rules(), NORTH, GROUPS, book())
+    assert verdict == RulesVerdict(
+        product="UHT milk 1 L",
+        tier="B",
+        region="N",
+        current_price=Decimal("7.00"),
+        new_price=Decimal("7.25"),
+        change_pct=Decimal("3.6"),
+        verdict="allowed",
+        approver="manager",
+        manager_limit_pct=Decimal(4),
+        cap_pct=Decimal(10),
+        clause="PP-04 §3.2",
+    )
+
+
+async def test_a_manager_cannot_check_another_region():
+    """A refusal decided by code from the token, before any lookup (an empty book would 404)."""
+    verdict = await check(rules(region="S"), NORTH, GROUPS, book(products=[]))
+    assert verdict == RulesVerdict(refusal="no_access")
+
+
+async def test_a_check_without_a_visible_price_is_not_found():
+    with pytest.raises(NotFound, match="no current price"):
+        await check(rules(product="Olive oil 1 L"), NORTH, GROUPS, book())
+
+
+async def test_a_check_on_several_matches_is_ambiguous():
+    with pytest.raises(Ambiguous) as several:
+        await check(rules(product="milk"), NORTH, GROUPS, book())
+    assert several.value.matches == ("Fresh milk 1 L", "UHT milk 1 L")
+
+
+async def test_fresh_produce_has_no_tier_limits():
+    tomatoes = Product("PRO-001", "Tomatoes 1 kg", "C")
+    prices = book([tomatoes], {("PRO-001", "N"): Decimal("8.00")})
+    verdict = await check(rules(product="Tomatoes 1 kg", pct="5"), NORTH, GROUPS, prices)
+    assert (verdict.verdict, verdict.clause) == ("needs_director", "PP-04 §3.4")
+    assert (verdict.manager_limit_pct, verdict.cap_pct) == (None, None)
