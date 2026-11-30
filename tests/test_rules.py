@@ -13,6 +13,7 @@ from proposals_api.domain.rules import (
     change_pct,
     check_decision,
     in_ramadan,
+    is_dates,
     parse_region_groups,
     price_after,
     required_approver,
@@ -257,6 +258,15 @@ def test_tier_c_and_dates_need_the_director_up_to_5_percent_in_ramadan():
     )
 
 
+def test_tier_b_in_ramadan_follows_pp04_unless_it_is_dates():
+    assert required_approver("B", D("3"), "UHT milk 1 L", on=RAMADAN) == ("manager", "PP-04 §3.2")
+
+
+def test_dates_are_the_word_dates_not_a_substring():
+    assert is_dates("Medjool dates 500 g")
+    assert not is_dates("Updates 1 L")
+
+
 def test_outside_ramadan_pp04_applies():
     assert required_approver("C", D("6"), "Cola 1 L", on=date(2026, 11, 21)) == (
         "manager",
@@ -310,3 +320,12 @@ def test_approving_during_ramadan_applies_pp07():
     for who in (north, director):
         check_decision(who, cola, approve=False, on=RAMADAN)
         check_decision(who, milk, approve=False, on=RAMADAN)
+
+
+def test_a_stored_director_never_relaxes():
+    """Drafted in Ramadan as PP-07 §3; approved in November, when the recomputed approver would be
+    the manager: the stored director still holds."""
+    north = authority(frozenset({G_NORTH}), False, GROUPS)
+    cola = _proposal(**COLA_3 | {"approver": "director", "clause": "PP-07 §3"})
+    with pytest.raises(Forbidden, match="needs the pricing director"):
+        check_decision(north, cola, approve=True, on=date(2026, 11, 21))
